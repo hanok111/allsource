@@ -465,6 +465,33 @@ def main():
         json.dumps(catalog, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
     stats["with_desc"] = sum(1 for a in deduped if a.get("localizedDescription"))
     stats["with_shots"] = sum(1 for a in deduped if a.get("screenshotURLs"))
+    # 分拆小源：精选(近90天,GitHub直连优先,上限1000) / 中文上游，避免大源列表卡顿
+    cutoff = NOW - timedelta(days=90)
+    recent = [a for a in deduped if a["_meta"]["dt"] and a["_meta"]["dt"] >= cutoff]
+    recent.sort(key=lambda a: (1 if a["_meta"]["github"] else 0,
+                               a["_meta"]["dt"].timestamp()), reverse=True)
+    featured = sorted(recent[:1000],
+                      key=lambda a: a["_meta"]["dt"].timestamp(), reverse=True)
+    cn_srcs = {"小王聚合", "Tony", "WuXu", "Laincat"}
+    cn_apps = [a for a in deduped if a["_meta"]["src"] in cn_srcs]
+    stats["featured"] = len(featured)
+    stats["cn"] = len(cn_apps)
+    for fname, subset, sname, ident, sub in [
+            ("featured.json", featured, "精选源", "com.hanok111.allsource.featured",
+             "近90天更新 · GitHub直连优先 · 带简介"),
+            ("cn.json", cn_apps, "中文源", "com.hanok111.allsource.cn",
+             "中文修改版 · 带简介")]:
+        sub_source = {
+            "name": sname, "identifier": ident, "subtitle": sub,
+            "description": f"{sname}，共 {len(subset)} 个应用。生成于 {NOW.strftime('%Y-%m-%d %H:%M UTC')}。",
+            "iconURL": "", "tintColor": "#2F6FED",
+            "featuredApps": [a["bundleIdentifier"] for a in subset[:5]],
+            "apps": [{k: v for k, v in a.items() if k != "_meta"} for a in subset],
+            "news": [],
+        }
+        (OUT_DIR / fname).write_text(
+            json.dumps(sub_source, ensure_ascii=False, separators=(",", ":")),
+            encoding="utf-8")
     for a in deduped:
         a.pop("_meta", None)
 
