@@ -325,6 +325,77 @@ def main():
                                 / max(1, len(pre_second)))
     stats["avg_name_after"] = (sum(len(a["name"]) for a in deduped)
                                / max(1, len(deduped)))
+    # ---- 远古版本过滤 ----
+    # 数据依据(2026-12-20 实测): wp.iosqh.top(情海静态源)1509条全为2023-2024、
+    # cdn.realmzer.xyz 125条全为2024, 日期是抓取时间、实际版本更旧, 修改版基本已被服务端拒绝。
+    VAR_WORDS = {'plus','pro','bh','lrd','moe','dl','ac','rx','sy','eos','cracked','patched',
+                 'multi','beta','alpha','lite','premium','mod','mods','tweak','ultimate',
+                 'enhanced','enchanced','reborn','oled','free','paid','stable','vip',
+                 '增强版','增强','破解版','破解','免拔卡','换区','汉化','去广告','解锁','会员',
+                 '多开','多功能','插件','旗舰版','高级版','国际版','净化','无水印','砸壳','虚拟定位','版'}
+    ANCIENT_HOSTS = {'wp.iosqh.top', 'cdn.realmzer.xyz'}
+    def famkey(name):
+        n = name.lower()
+        norm = re.sub(r'[\s\-_·•\[\]()（）]+', '', n)
+        for b in ('tiktok', 'youtube', 'instagram'):
+            if b in norm:
+                return b
+        toks = [t for t in re.split(r'[^a-z0-9\u4e00-\u9fff]+', n) if t and t not in VAR_WORDS]
+        if not toks:
+            return norm
+        if re.fullmatch(r'[a-z0-9]+', toks[0]):
+            t = re.sub(r'^(bh|dl)', '', toks[0]) if len(toks[0]) > 5 else toks[0]
+            return t + ' ' + toks[1] if len(toks) > 1 and re.fullmatch(r'[a-z0-9]+', toks[1]) else t
+        return toks[0]
+    from collections import defaultdict, Counter
+    fam = defaultdict(list)
+    for a in deduped:
+        fam[famkey(a["name"])].append(a)
+    def major(a):
+        m = re.match(r'(\d+)', a["versions"][0]["version"])
+        return int(m.group(1)) if m else None
+    kw_before = {kw: sum(1 for a in deduped if kw in a["name"].lower())
+                 for kw in ('tiktok', 'youtube', 'instagram', '微信')}
+    year_before = Counter(a["_meta"]["dt"].year if a["_meta"]["dt"] else None for a in deduped)
+    reasons, kept = Counter(), []
+    for a in deduped:
+        m, t = a["_meta"], a["_meta"]["dt"]
+        fk = famkey(a["name"]); f = fam[fk]
+        fmax = max([x["_meta"]["dt"] for x in f if x["_meta"]["dt"]], default=None)
+        fmaj = max([major(x) or 0 for x in f], default=0)
+        r = None
+        if t and t < datetime(2022, 1, 1, tzinfo=timezone.utc):
+            r = 'pre2022'
+        elif t and t < datetime(2023, 1, 1, tzinfo=timezone.utc) and not (m["github"] and len(f) == 1):
+            r = 'pre2023'
+        elif t and t < datetime(2025, 1, 1, tzinfo=timezone.utc) and m["host"] in ANCIENT_HOSTS:
+            r = 'ancient_static_host'
+        elif t and len(f) > 1 and fmax and fmax >= NOW - timedelta(days=183) \
+                and t < fmax - timedelta(days=548):
+            r = 'family_old_variant'
+        elif t and len(f) > 1 and fmax and not m["github"] and t < fmax - timedelta(days=730):
+            r = 'family_stale_nongh'
+        elif fk in ('tiktok', 'youtube', 'instagram') and major(a) and major(a) >= 10 \
+                and fmaj >= 40 and major(a) < fmaj * 0.7:
+            r = 'version_lag'
+        if r:
+            reasons[r] += 1
+        else:
+            kept.append(a)
+    stats["filter_before"] = len(deduped)
+    stats["filter_reasons"] = dict(reasons)
+    stats["kw_before"] = kw_before
+    stats["kw_after"] = {kw: sum(1 for a in kept if kw in a["name"].lower()) for kw in kw_before}
+    stats["year_before"] = {str(k): v for k, v in sorted(year_before.items(), key=lambda x: str(x[0]))}
+    stats["year_after"] = {str(k): v for k, v in sorted(
+        Counter(a["_meta"]["dt"].year if a["_meta"]["dt"] else None for a in kept).items(),
+        key=lambda x: str(x[0]))}
+    deduped = kept
+    stats["tiktok_after"] = stats["kw_after"]["tiktok"]
+    stats["tiktok_list"] = sorted(
+        [(a["name"], a["versions"][0]["version"],
+          a["versions"][0].get("date", "-")[:10]) for a in deduped
+         if "tiktok" in a["name"].lower()], key=lambda x: x[2], reverse=True)
     deduped.sort(key=lambda a: (a["_meta"]["dt"] is not None,
                                 a["_meta"]["dt"].timestamp() if a["_meta"]["dt"] else 0),
                  reverse=True)
@@ -369,10 +440,13 @@ def main():
               f"- 版本按文件名修正: **{stats['version_fixed']}** 处",
               f"- 无下载链接丢弃: **{stats['dropped_no_url']}** 条",
               f"- 最终文件大小: **{final_size/1024:.0f} KB**（{final_size/1048576:.2f} MB）",
-              f"- 二次去重(清洗后同名): {stats.get('pre_second',0)} -> {len(deduped)} 条"
+              f"- 二次去重(清洗后同名): {stats.get('pre_second',0)} -> {stats.get('filter_before',0)} 条"
               f"（同名合并去掉 {stats.get('name_merged',0)} 条；同名不同作者保留组 {stats.get('name_kept_groups',0)} 组）",
               f"- 名称平均长度: {stats.get('avg_name_before',0):.1f} -> {stats.get('avg_name_after',0):.1f} 字符",
-              f"- TikTok 相关条目: {stats.get('tiktok_before',0)} -> {stats.get('tiktok_after',0)} 条"]
+              f"- TikTok 相关条目: {stats.get('tiktok_before',0)} -> {stats.get('tiktok_after',0)} 条",
+              f"- 远古过滤: {stats.get('filter_before',0)} -> {len(deduped)} 条, 按规则删 {stats.get('filter_reasons',{})}",
+              f"- 热门族过滤前后: {stats.get('kw_before',{})} -> {stats.get('kw_after',{})}",
+              f"- 日期年份分布: {stats.get('year_before',{})} -> {stats.get('year_after',{})}"]
     lines += ["\n## TikTok 保留清单\n", "| 名称 | 版本 | 日期 |", "|---|---|---|"]
     for nm, ver, dt in stats.get("tiktok_list", []):
         lines.append(f"| {nm} | {ver} | {dt} |")
