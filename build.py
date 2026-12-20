@@ -204,7 +204,14 @@ def normalize(app, src_name, src_prio):
     if not subtitle:
         old_sub = (app.get("subtitle") or "").strip()
         subtitle = "" if "资源专区" in old_sub else old_sub[:80]
-    desc = ""
+    desc = str(app.get("localizedDescription") or app.get("description")
+               or app.get("versionDescription") or "").strip()
+    desc = re.sub(r"\s+", " ", desc)[:600]
+    shots = app.get("screenshotURLs") or app.get("screenshots") or []
+    if isinstance(shots, dict):
+        shots = shots.get("iphone") or shots.get("ipad") or []
+    shots = [s for s in shots if isinstance(s, str) and s.startswith("http")][:5] \
+        if isinstance(shots, list) else []
     out = {
         "name": name,
         "bundleIdentifier": bid if bid else "com.allsource." + (norm_name(name)[:40] or "app"),
@@ -221,8 +228,13 @@ def normalize(app, src_name, src_prio):
     }
     if subtitle:
         out["subtitle"] = subtitle
-    if desc and not subtitle:
+    if desc:
         out["localizedDescription"] = desc
+    if shots:
+        out["screenshotURLs"] = shots
+    tint = str(app.get("tintColor") or "").strip()
+    if re.fullmatch(r"#?[0-9a-fA-F]{6}", tint):
+        out["tintColor"] = tint if tint.startswith("#") else "#" + tint
     host = urlparse(v["downloadURL"]).netloc.lower()
     out["_meta"] = {
         "src": src_name, "prio": src_prio, "host": host, "dt": v["_dt"],
@@ -233,6 +245,32 @@ def normalize(app, src_name, src_prio):
         "orig_name": orig_name, "dev": dev,
     }
     return out
+
+
+CATEGORY_RULES = [
+    ("社交", ("微信", "qq", "telegram", "whatsapp", "discord", "instagram", "tiktok",
+              "抖音", "小红书", "微博", "twitter", "facebook", "snapchat", "line")),
+    ("影音", ("youtube", "bilibili", "哔哩", "music", "音乐", "video", "视频", "movie",
+              "电影", "spotify", "netflix", "twitch", "player", "播放", "直播", "tv")),
+    ("游戏", ("game", "游戏", "minecraft", "roblox", "pokemon", "genshin", "原神",
+              "王者", "和平精英", "pubg", "fortnite", "emu", "模拟器")),
+    ("工具", ("tool", "工具", "vpn", "proxy", "代理", "browser", "浏览器", "file",
+              "文件", "download", "下载", "tweak", "插件", "注入", "定位", "签名")),
+    ("阅读", ("book", "阅读", "小说", "漫画", "manga", "reader", "rss", "新闻")),
+    ("摄影", ("photo", "camera", "相机", "修图", "p图", "image", "图片", "壁纸")),
+    ("购物", ("淘宝", "拼多多", "京东", "shop", "购物", "外卖", "美团", "饿了么")),
+    ("金融", ("bank", "银行", "支付", "alipay", "支付宝", "wallet", "钱包", "股票")),
+]
+
+
+def categorize(app):
+    text = (app["name"] + " " + app.get("localizedDescription", "")[:120]).lower()
+    for cat, words in CATEGORY_RULES:
+        if any(w in text for w in words):
+            return cat
+    if re.search(r"[\u4e00-\u9fff]", app["name"]):
+        return "中文应用"
+    return "其他"
 
 
 def score(app):
@@ -400,6 +438,33 @@ def main():
                                 a["_meta"]["dt"].timestamp() if a["_meta"]["dt"] else 0),
                  reverse=True)
     stats["no_date"] = sum(1 for a in deduped if a["_meta"]["dt"] is None)
+    catalog = {
+        "name": "全覆盖清洗源目录",
+        "generatedAt": NOW.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "total": len(deduped),
+        "apps": [{
+            "name": a["name"],
+            "bundleIdentifier": a["bundleIdentifier"],
+            "developerName": a["developerName"],
+            "iconURL": a["iconURL"],
+            "subtitle": a.get("subtitle", ""),
+            "description": a.get("localizedDescription", ""),
+            "screenshotURLs": a.get("screenshotURLs", []),
+            "tintColor": a.get("tintColor", ""),
+            "category": categorize(a),
+            "upstream": a["_meta"]["src"],
+            "githubDirect": a["_meta"]["github"],
+            "version": a["versions"][0]["version"],
+            "date": a["versions"][0].get("date", ""),
+            "size": a["versions"][0].get("size", 0),
+            "minOSVersion": a["versions"][0].get("minOSVersion", ""),
+            "downloadURL": a["versions"][0]["downloadURL"],
+        } for a in deduped],
+    }
+    (OUT_DIR / "catalog.json").write_text(
+        json.dumps(catalog, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    stats["with_desc"] = sum(1 for a in deduped if a.get("localizedDescription"))
+    stats["with_shots"] = sum(1 for a in deduped if a.get("screenshotURLs"))
     for a in deduped:
         a.pop("_meta", None)
 
