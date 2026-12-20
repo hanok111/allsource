@@ -24,7 +24,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add source.json catalog.json report.md
+          git add source.json catalog.json featured.json cn.json report.md
           if git diff --cached --quiet; then
             echo "No changes"
           else
