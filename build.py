@@ -103,9 +103,40 @@ def is_synthetic_bundle(bid):
     if not bid or "." not in bid:
         return True
     b = bid.lower()
-    if any(k in b for k in ("baka", "synthetic", "unknown", "placeholder")):
+    if any(k in b for k in ("baka", "synthetic", "unknown", "placeholder",
+                            "qinghai.source", "iospo.", ".source.a")):
+        return True
+    if re.search(r"\.a\d{3,}$", b):
         return True
     return bool(re.search(r"[0-9a-f]{16,}", b))
+
+
+PLACEHOLDER_DEV = ("ios资源专区", "iOS资源专区", "unknown developer", "unknown", "未知开发者", "")
+
+def clean_name(name):
+    n = str(name or "").strip()
+    n = re.sub(r"^\s*[\[【][^\]】]{1,12}[\]】]\s*", "", n)          # [影音] 前缀
+    n = re.sub(r"\s*[\(（]\s*20\d{2}[-/.]\d{1,2}[-/.]\d{1,2}\s*[\)）]\s*$", "", n)  # 尾部日期括号
+    n = re.sub(r"\s*[\(（]\s*20\d{2}[-/.]\d{1,2}\s*[\)）]\s*$", "", n)
+    # 版本段：_32.7.0 / -32.4.0 / 空格32.9.1 / 紧贴中文或字母的 32.9.1 / v1.2.3
+    n = re.sub(r"(?<=[\w\u4e00-\u9fff])[-_ ]?v?\d+\.\d+(?:\.\d+){0,3}(?=$|[\s_\-\(（\u4e00-\u9fff])", " ", n, flags=re.I)
+    n = re.sub(r"[-_ ]v?\d+\.\d+(?:\.\d+){0,3}(?=$|[\s_\-])", " ", n, flags=re.I)
+    n = re.sub(r"(?<=[A-Za-z])\d+-\d+-\d+(?=[\u4e00-\u9fff\s]|$)", " ", n)  # TikTok32-5-0免拔卡
+    n = n.replace("_", " ")
+    n = re.sub(r"\s*[\(（][^\(\)（）]*\d+\.\d+[^\(\)（）]*[\)）]\s*$", "", n)  # 尾部含版本括号
+    n = re.sub(r"[\s\-·•|/]+$", "", n)
+    n = re.sub(r"\s+", " ", n).strip(" -_·•")
+    # 中英文之间补空格便于阅读：TikTok免拔卡 -> TikTok 免拔卡（仅字母后接中文且中文段>=2字）
+    n = re.sub(r"([A-Za-z])([\u4e00-\u9fff]{2,})", r"\1 \2", n)
+    return n or str(name or "").strip()
+
+
+def fmt_size(size):
+    if not isinstance(size, (int, float)) or size <= 0:
+        return ""
+    if size >= 1048576:
+        return f"{size/1048576:.0f}MB" if size >= 10485760 else f"{size/1048576:.1f}MB"
+    return f"{size/1024:.0f}KB"
 
 
 def extract_apps(data):
@@ -158,12 +189,26 @@ def normalize(app, src_name, src_prio):
         stats["version_fixed"] += 1
     elif fv and not v["version"]:
         v["version"] = fv
-    subtitle = (app.get("subtitle") or "").strip()[:80]
-    desc = re.sub(r"\s+", " ", (app.get("localizedDescription") or app.get("description") or "").strip())[:80]
+    orig_name = name
+    name = clean_name(name)[:60]
+    dev = str(app.get("developerName") or app.get("developer") or "").strip()
+    if dev.lower() in PLACEHOLDER_DEV or "资源专区" in dev:
+        dev = src_name
+    sub_parts = []
+    if v["_dt"]:
+        sub_parts.append(v["_dt"].strftime("%Y-%m-%d"))
+    sz = fmt_size(v["size"])
+    if sz:
+        sub_parts.append(sz)
+    subtitle = " · ".join(sub_parts)
+    if not subtitle:
+        old_sub = (app.get("subtitle") or "").strip()
+        subtitle = "" if "资源专区" in old_sub else old_sub[:80]
+    desc = ""
     out = {
-        "name": name[:80],
+        "name": name,
         "bundleIdentifier": bid if bid else "com.allsource." + (norm_name(name)[:40] or "app"),
-        "developerName": (app.get("developerName") or app.get("developer") or src_name)[:60],
+        "developerName": dev[:60],
         "iconURL": app.get("iconURL") or app.get("icon") or "",
         "versions": [{
             "version": v["version"] or "1.0",
@@ -185,6 +230,7 @@ def normalize(app, src_name, src_prio):
         "github": host in ("github.com", "objects.githubusercontent.com",
                            "release-assets.githubusercontent.com"),
         "synthetic": is_synthetic_bundle(bid), "norm": norm_name(name),
+        "orig_name": orig_name, "dev": dev,
     }
     return out
 
@@ -245,7 +291,40 @@ def main():
         key = app["bundleIdentifier"].lower()
         if key not in best3 or score(app) > score(best3[key]):
             best3[key] = app
-    deduped = list(best3.values())
+    pre_second = list(best3.values())
+    # 二次去重：清洗后同名合并（针对合成ID多版本堆叠）。
+    # 保护规则：同名但均为真实bundleId且开发者互不相同（同名不同作者）时不合并，宁可保留。
+    def score2(app):
+        m = app["_meta"]
+        return (m["vt"], m["dt"].timestamp() if m["dt"] else 0,
+                1 if m["github"] else 0, -m["prio"])
+    groups = {}
+    for app in pre_second:
+        groups.setdefault(app["_meta"]["norm"], []).append(app)
+    deduped, name_merged, name_kept_groups = [], 0, 0
+    for norm, grp in groups.items():
+        if len(grp) == 1:
+            deduped.append(grp[0]); continue
+        devs = {g["_meta"]["dev"].lower() for g in grp if g["_meta"]["dev"]}
+        all_real = all(not g["_meta"]["synthetic"] for g in grp)
+        if all_real and len(devs) > 1:
+            deduped.extend(grp); name_kept_groups += 1; continue
+        deduped.append(max(grp, key=score2)); name_merged += len(grp) - 1
+    stats["pre_second"] = len(pre_second)
+    stats["name_merged"] = name_merged
+    stats["name_kept_groups"] = name_kept_groups
+    tk_before = [a for a in pre_second if "tiktok" in a["_meta"]["orig_name"].lower()]
+    tk_after = [a for a in deduped if "tiktok" in a["name"].lower()]
+    stats["tiktok_before"] = len(tk_before)
+    stats["tiktok_after"] = len(tk_after)
+    stats["tiktok_list"] = sorted(
+        [(a["name"], a["versions"][0]["version"],
+          a["versions"][0].get("date", "-")[:10]) for a in tk_after],
+        key=lambda x: x[2], reverse=True)
+    stats["avg_name_before"] = (sum(len(a["_meta"]["orig_name"]) for a in pre_second)
+                                / max(1, len(pre_second)))
+    stats["avg_name_after"] = (sum(len(a["name"]) for a in deduped)
+                               / max(1, len(deduped)))
     deduped.sort(key=lambda a: (a["_meta"]["dt"] is not None,
                                 a["_meta"]["dt"].timestamp() if a["_meta"]["dt"] else 0),
                  reverse=True)
@@ -289,7 +368,14 @@ def main():
               f"- 无日期排最后: **{stats['no_date']}** 个",
               f"- 版本按文件名修正: **{stats['version_fixed']}** 处",
               f"- 无下载链接丢弃: **{stats['dropped_no_url']}** 条",
-              f"- 最终文件大小: **{final_size/1024:.0f} KB**（{final_size/1048576:.2f} MB）"]
+              f"- 最终文件大小: **{final_size/1024:.0f} KB**（{final_size/1048576:.2f} MB）",
+              f"- 二次去重(清洗后同名): {stats.get('pre_second',0)} -> {len(deduped)} 条"
+              f"（同名合并去掉 {stats.get('name_merged',0)} 条；同名不同作者保留组 {stats.get('name_kept_groups',0)} 组）",
+              f"- 名称平均长度: {stats.get('avg_name_before',0):.1f} -> {stats.get('avg_name_after',0):.1f} 字符",
+              f"- TikTok 相关条目: {stats.get('tiktok_before',0)} -> {stats.get('tiktok_after',0)} 条"]
+    lines += ["\n## TikTok 保留清单\n", "| 名称 | 版本 | 日期 |", "|---|---|---|"]
+    for nm, ver, dt in stats.get("tiktok_list", []):
+        lines.append(f"| {nm} | {ver} | {dt} |")
     for ref in ("小王聚合", "Accretion"):
         if ref in raw_sizes:
             lines.append(f"- 对比 {ref} 全量原始大小: {raw_sizes[ref]/1024:.0f} KB"
